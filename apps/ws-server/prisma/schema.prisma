@@ -1,0 +1,17 @@
+generator client {
+  provider   = "prisma-client-js"
+  engineType = "client"
+}
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+model Room {
+  id String @id @db.Uuid
+  salt String
+  seq Int @default(0)
+  snapshot Bytes
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(6)
+  @@index([expiresAt], map:"rooms_expiry")
+  @@map("rooms")
+}
