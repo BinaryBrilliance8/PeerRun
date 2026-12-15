@@ -1,0 +1,91 @@
+name: peerrun
+x-env: &env
+  PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:-http://127.0.0.1:3100}"
+  JWT_SECRET: "${JWT_SECRET:-peerrun_local_dev_only_replace_before_sharing_2026}"
+  DATABASE_URL: postgresql://peer:peer-local@postgres:5432/peer
+  REDIS_URL: redis://redis:6379/0
+  LLM_URL: "${LLM_URL:-}"
+  LLM_KEY: "${LLM_KEY:-}"
+  LLM_MODEL: "${LLM_MODEL:-auto}"
+x-healthy: &healthy
+  interval: 3s
+  timeout: 5s
+  retries: 40
+x-ws: &ws
+  init: true
+  build: {context: ., target: services}
+  healthcheck:
+    <<: *healthy
+    test: ["CMD","node","-e","fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1))"]
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: {POSTGRES_USER: peer, POSTGRES_PASSWORD: peer-local, POSTGRES_DB: peer}
+    volumes: ["pg:/var/lib/postgresql/data"]
+    healthcheck:
+      <<: *healthy
+      test: ["CMD","pg_isready","-h","127.0.0.1","-U","peer"]
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server","--maxmemory","128mb","--maxmemory-policy","noeviction","--save","","--appendonly","no"]
+    healthcheck:
+      <<: *healthy
+      test: ["CMD","redis-cli","ping"]
+  ws1:
+    <<: *ws
+    environment:
+      <<: *env
+      REPLICA_ID: ws1
+    command: ["sh","-ec","node_modules/.bin/prisma migrate deploy --schema apps/ws-server/prisma/schema.prisma && exec node apps/ws-server/dist/main.js"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  ws2:
+    <<: *ws
+    environment:
+      <<: *env
+      REPLICA_ID: ws2
+    depends_on:
+      ws1: {condition: service_healthy}
+  web:
+    build: {context: ., target: web}
+    healthcheck:
+      <<: *healthy
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1))"]
+  nginx:
+    image: nginx:1.28-alpine
+    volumes: ["./nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["127.0.0.1:3100:3100"]
+    depends_on:
+      ws1: {condition: service_healthy}
+      ws2: {condition: service_healthy}
+      web: {condition: service_healthy}
+    healthcheck:
+      <<: *healthy
+      test: ["CMD","wget","-q","-O","/dev/null","http://127.0.0.1:3100/"]
+  runner:
+    image: peerrun-sandbox:local
+    pull_policy: build
+    build: ./apps/executor/runner
+    network_mode: none
+    read_only: true
+    cap_drop: ["ALL"]
+  executor:
+    build: {context: ., target: services}
+    user: "0:0"
+    init: true
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+    command: ["node","apps/executor/dist/main.js"]
+    depends_on:
+      runner: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      <<: *healthy
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:8099').then(r=>process.exit(r.ok?0:1))"]
+volumes:
+  pg:
